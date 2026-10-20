@@ -1,0 +1,233 @@
+= LLM module =
+
+Module name: **llm**
+<br/>
+Enable this module in ***site/_modules.php*** to use it.
+.
+This module provides an OpenAI v1/chat/completions and v1/embeddings -compatible chat
+and embeddings client, tool-call registration, a Qdrant vector database client.
+The LLM client stores chat messages in the ***llmchat*** database table and
+therefore requires the current ***$user*** object and the CodKep database API.
+.
+=== Database schema ===
+
+The ***hook_llm_required_sql_schema()*** hook declares the ***llmchat*** table:
+
+| column | type | purpose |
+|---|---|---|
+| xid | SERIAL | Message order / unique row id |
+| chatid | VARCHAR(32) NOT NULL | Chat owner, set to the current user's login |
+| ttype | VARCHAR(256) NOT NULL | Stored message type |
+| subid | VARCHAR(256) | Tool call id for tool results |
+| tm | TIMESTAMP | Message timestamp |
+| arch | BOOLEAN DEFAULT FALSE | Archive flag |
+| txt | TEXT | Message text or serialized tool calls |
+
+Visit the SQL schema editor after enabling the module so the required table is
+created.
+.
+=== Registering tools ===
+
+***register_llm_tool($name, $definition, $callback)*** registers a function
+tool for subsequent chat requests. The definition is sent to the LLM server
+using the OpenAI-compatible ***tools*** request field. It should be a standard
+function tool definition, for example:
+
+~~~php
+register_llm_tool(
+    'lookup_record',
+    [
+        'type' => 'function',
+        'function' => [
+            'name' => 'lookup_record',
+            'description' => 'Look up a record by identifier.',
+            'parameters' => [
+                'type' => 'object',
+                'properties' => [
+                    'id' => ['type' => 'string'],
+                ],
+                'required' => ['id'],
+            ],
+        ],
+    ],
+    'lookup_record_callback'
+);
+~~~
+
+The callback must be callable and receives the decoded function arguments as
+its only argument. Its result is encoded as JSON and appended to chat history
+as a ***tool*** message.
+.
+=== AskLLM Class ===
+
+***AskLLM*** sends non-streaming chat-completion and embedding requests to
+OpenAI-compatible endpoints. Chat history and user/assistant/tool messages are
+persisted in ***llmchat*** for the current user.
+.
+==== Constructor ====
+
+@@@new AskLLM($server_url, $model = null, $api_key = null)@@@
+<br/>
+Create a client for the URL of the API endpoint to call. Pass a chat
+completions endpoint to use chat methods or an embeddings endpoint to use
+***embed_text()***. The optional model and API key are applied to both request
+types.
+
+- ***$server_url*** - Endpoint URL. (http://192.168.1.10:8082)
+- ***$model*** - Optional model identifier. Omitted from the request when null or empty.
+- ***$api_key*** - Optional bearer token. Omitted from the Authorization header
+  when null or empty.
+
+The default chat settings are temperature ***0.6***, maximum output
+***16384*** tokens, and a history window of ***32*** stored rows.
+
+==== Configuration methods ====
+
+@@@$llm->set_developer_instructions($prompt)@@@
+<br/>
+Set the developer instructions used in API requests. The default is
+***You are a helpful assistant.***. Calling this before or after
+***load_history()*** updates the developer instructions.
+.
+@@@$llm->set_temperature($temperature)@@@
+<br/>
+Set the chat request's ***temperature*** value. The value is sent as provided.
+.
+@@@$llm->set_max_tokens($max_tokens)@@@
+<br/>
+Set the chat request's ***max_tokens*** value. The value is sent as provided.
+.
+@@@$llm->set_max_history_length($max_history_length)@@@
+<br/>
+Set the maximum number of stored chat rows loaded by ***load_history()***.
+Default: ***32***. Rows are selected newest-first by ***xid***, then sent in
+chronological order. Any leading tool-result rows whose assistant tool call is
+outside the selected window are omitted.
+
+==== Chat methods ====
+
+@@@$llm->load_history()@@@
+<br/>
+Load the current user's stored history into the outgoing message list, preceded
+by the configured system prompt. The history window is controlled by
+***set_max_history_length()***.
+.
+@@@$llm->append_user_request($text)@@@
+<br/>
+Append the user message to the outgoing message list and persist it in
+***llmchat***.
+.
+@@@$llm->call_llm_server()@@@
+<br/>
+POST a JSON request to the configured chat endpoint. The request contains
+***messages***, ***temperature*** and ***max_tokens***, plus ***model*** when
+configured and ***tools*** when one or more tools have been registered.
+Connection timeout is 5 seconds and total request timeout is 50 seconds.
+.
+On a normal response, return the trimmed assistant ***message.content*** and
+persist it in chat history. For a tool-call response, execute the registered
+callbacks, save the assistant tool-call and tool-result messages, reload
+history, and call the model again.
+.
+Possible error return strings:
+
+- ***ERROR:NOT-AVAILABLE*** - Request encoding, cURL, HTTP status, response JSON,
+  or response structure failed; invalid/missing tool-call data also returns
+  this value.
+- ***ERROR:TOO-LONG*** - The server returned ***finish_reason = length***.
+
+Transport and HTTP failures are also written using the application's ***d1()***
+logger. The method does not throw for chat request failures.
+.
+Example:
+
+~~~php
+$llm = new AskLLM('http://192.168.1.22:9000');
+$llm->set_developer_instructions('You are a helpful assistant.');
+$llm->set_temperature(0.7);
+$llm->set_max_tokens(2048);
+$llm->set_max_history_length(24);
+$llm->load_history();
+$llm->append_user_request('Hello!');
+$answer = $llm->call_llm_server();
+
+if($answer === 'ERROR:NOT-AVAILABLE' || $answer === 'ERROR:TOO-LONG')
+{
+    // Handle the failed or truncated request.
+}
+~~~
+.
+@@@$llm->embed_text($text)@@@
+<br/>
+POST ***input*** and, when configured, ***model*** to the configured embeddings
+endpoint. Return the first embedding vector as an array. On request, HTTP,
+encoding or response-format errors, throw an ***Exception***.
+.
+==== Tool-call handling ====
+
+@@@$llm->handle_tool_calls($tool_calls, $no_db_action = false)@@@
+<br/>
+Execute the supplied OpenAI-compatible function tool calls. When
+***$no_db_action*** is false (the default), persist the assistant tool-call
+message and each tool result in ***llmchat***. When true, callbacks still run,
+but those rows are not written. Unsupported tools/types and empty callback
+results are represented as error objects in tool results. The method returns
+the result of the final tool call in the supplied list.
+.
+=== Qdrant_VectorDB API ===
+
+***Qdrant_VectorDB*** stores and queries text vectors in a Qdrant collection.
+.
+@@@new Qdrant_VectorDB($url)@@@
+<br/>
+Create a client using the Qdrant server base URL. The defaults are collection
+***default_collection*** and vector name ***default_vectorname***.
+.
+@@@$qd->set_collection($collection, $vectorname)@@@
+<br/>
+Set the Qdrant collection and named vector to use for subsequent operations.
+.
+@@@$qd->set_embedding_function($function)@@@
+<br/>
+Set a callable that accepts text and returns its embedding vector. Required by
+***put()*** and ***search()***.
+.
+@@@$qd->text_to_uuid($text)@@@
+<br/>
+Return a deterministic UUID-shaped identifier derived from the MD5 hash of
+the input text.
+.
+@@@$qd->xpld_text($text)@@@
+<br/>
+Split text at its first colon and return an associative array with ***id*** and
+***text*** entries. If no colon exists, ***id*** is the whole input and
+***text*** is an empty string.
+.
+@@@$qd->put($id, $plaintext)@@@
+<br/>
+Embed ***$plaintext*** and upsert it into the configured collection. The point
+id is derived from ***$id*** and the payload stores ***$id:$plaintext*** under
+the ***text*** key. Return true on success; throw an ***Exception*** if
+embedding is not configured or the Qdrant request fails.
+.
+@@@$qd->get($id)@@@
+<br/>
+Fetch a point by its Qdrant point id and return its stored payload split into
+the original application id and text. A found point returns ***found***,
+***dbid***, ***id*** and ***text*** keys. If the response has no result, return
+***['found' => false, 'id' => '', 'text' => '']***. A cURL failure throws an
+***Exception***.
+.
+@@@$qd->search($plaintext, $limit = 5)@@@
+<br/>
+Embed the query and search the configured named vector in Qdrant. Return an
+array of matches with ***dbid***, ***score***, ***id*** and ***text*** keys.
+Throws an ***Exception*** if no embedding function is set or the Qdrant
+request fails.
+.
+=== Utility function ===
+
+@@@cosine_similarity(array $a, array $b)@@@
+<br/>
+Return the cosine similarity of two numeric vectors. Inputs should have equal,
+non-zero lengths and non-zero magnitudes.
