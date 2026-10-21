@@ -56,6 +56,7 @@ class AskLLM
     private $temperature;
     private $max_tokens;
     private $max_history_length;
+    private $options;
 
     public function __construct($server_url, $model = null, $api_key = null)
     {
@@ -68,6 +69,7 @@ class AskLLM
         $this->temperature = 0.6;
         $this->max_tokens = 16384;
         $this->max_history_length = 32;
+        $this->options = [];
     }
 
     public function set_developer_instructions($devins)
@@ -90,6 +92,11 @@ class AskLLM
     public function set_max_tokens($max_tokens)
     {
         $this->max_tokens = $max_tokens;
+    }
+
+    public function set_options($option_name,$option_value)
+    {
+        $this->options[$option_name] = $option_value;
     }
 
     public function set_max_history_length($max_history_length)
@@ -186,6 +193,25 @@ class AskLLM
                 $data['tools'][] = $tool['definition'];
             }
         }
+
+        if(isset($this->options['enable_thinking_kwargs_top']))
+        {
+            $data["chat_template_kwargs"] = [
+                "enable_thinking" =>
+                    $this->options['enable_thinking_kwargs_top'] == 'true' ? true : false
+            ];
+        }
+
+        if(isset($this->options['enable_thinking_kwargs_extrab']))
+        {
+            $data["extra_body"] = [
+                "chat_template_kwargs" => [
+                    "enable_thinking" =>
+                        $this->options['enable_thinking_kwargs_extrab'] == 'true' ? true : false
+                ]
+            ];
+        }
+
         return $data;
     }
 
