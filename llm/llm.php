@@ -25,6 +25,7 @@ function hook_llm_required_sql_schema()
             "columns" => [
                 'xid'      => 'SERIAL',
                 'chatid'   => 'VARCHAR(32) NOT NULL',
+                'cuserid'  => 'VARCHAR(32) NOT NULL',
                 'ttype'    => 'VARCHAR(256) NOT NULL',
                 'subid'    => 'VARCHAR(256)',
                 'tm'       => 'TIMESTAMP',
@@ -57,6 +58,7 @@ class AskLLM
     private $max_tokens;
     private $max_history_length;
     private $options;
+    private $last_chatid;
 
     public function __construct($server_url, $model = null, $api_key = null)
     {
@@ -70,6 +72,8 @@ class AskLLM
         $this->max_tokens = 16384;
         $this->max_history_length = 32;
         $this->options = [];
+        $this->options['clean_toolresults'] = 'no';
+        $this->last_chatid = '';
     }
 
     public function set_developer_instructions($devins)
@@ -109,13 +113,26 @@ class AskLLM
         $this->messages_block = $this->assemble_messages_block();
     }
 
+    public function set_last_chatid($chatid)
+    {
+        $this->last_chatid = $chatid;
+    }
+
+    private function generate_chatid()
+    {
+        $chatid = date('ymdHis') . sprintf('%04d', rand(0, 9999));
+        $this->last_chatid = $chatid;
+        return $chatid;
+    }
+
     private function assemble_messages_block()
     {
         global $user;
 
         $q = db_query('llmchat')
-                ->get_a(['xid','ttype','tm','txt','subid'])
-                ->cond_fv('chatid',$user->login,'=')
+                ->get_a(['xid','chatid','ttype','tm','txt','subid'])
+                ->cond_fv('cuserid',$user->login,'=')
+                ->cond_fb('arch',['opposite' => true])
                 ->sort('xid',['direction' => 'REVERSE'])
                 ->length($this->max_history_length)
                 ->execute_to_arrays();
@@ -140,6 +157,8 @@ class AskLLM
                 'content' => $qmsg['txt'],
             ];
 
+            $this->last_chatid = $qmsg['chatid'];
+
             $last_role = $block['role'];
 
             if($block['role'] == 'assistant_toolcall')
@@ -161,11 +180,19 @@ class AskLLM
         if($last_role == 'user')
         {
             //Clean up tool results from the text to save context
-            $q = db_update('llmchat')
-                    ->set_fv('txt','{"truncated": true,"reason": "context_reduction","tool_result_removed": true}')
-                    ->cond_fv('ttype','tool','=')
-                    ->cond_fv('chatid',$user->login,'=')
-                    ->execute();
+            if($this->options['clean_toolresults'] == 'yes')
+            {
+                $q = db_update('llmchat')
+                        ->set_fv('txt','{"truncated": true,"reason": "context_reduction","tool_result_removed": true}')
+                        ->cond_fv('ttype','tool','=')
+                        ->cond_fv('cuserid',$user->login,'=')
+                        ->execute();
+            }
+        }
+
+        if($this->last_chatid == '')
+        {
+            $this->last_chatid = $this->generate_chatid();
         }
 
         return $messages_block;
@@ -222,8 +249,17 @@ class AskLLM
             'role' => 'user',
             'content' => $usrtext,
         ];
+
+        if($this->last_chatid == '')
+        {
+            $this->last_chatid = $this->generate_chatid();
+        }
+
         db_insert('llmchat')
-            ->set_fv_a(['ttype' => 'user', 'txt' => $usrtext,'chatid' => $user->login])
+            ->set_fv_a(['ttype' => 'user',
+                        'txt' => $usrtext,
+                        'cuserid' => $user->login,
+                        'chatid' => $this->last_chatid])
             ->set_fe('tm','now()')
             ->execute();
         d1('***** AI Chat (' . $user->login . '): ' . $usrtext);
@@ -390,7 +426,10 @@ class AskLLM
             $response_text = trim($response_text);
 
             db_insert('llmchat')
-                ->set_fv_a(['ttype' => 'assistant', 'txt' => $response_text,'chatid' => $user->login])
+                ->set_fv_a(['ttype' => 'assistant',
+                            'txt' => $response_text,
+                            'cuserid' => $user->login,
+                            'chatid' => $this->last_chatid])
                 ->set_fe('tm','now()')
                 ->execute();
 
@@ -408,7 +447,10 @@ class AskLLM
         if(!$no_db_action)
         {
             db_insert('llmchat')
-                ->set_fv_a(['ttype' => 'assistant_toolcall', 'txt' => serialize($decoded_toolcall_part),'chatid' => $user->login])
+                ->set_fv_a(['ttype' => 'assistant_toolcall',
+                            'txt' => serialize($decoded_toolcall_part),
+                            'cuserid' => $user->login,
+                            'chatid' => $this->last_chatid])
                 ->set_fe('tm','now()')
                 ->execute();
         }
@@ -462,13 +504,25 @@ class AskLLM
                     ->set_fv_a(['ttype' => 'tool',
                                 'subid' => $tool_call['id'],
                                 'txt' => json_encode($result,JSON_UNESCAPED_UNICODE),
-                                'chatid' => $user->login
+                                'cuserid' => $user->login,
+                                'chatid' => $this->last_chatid
                             ])
                     ->set_fe('tm','now()')
                     ->execute();
             }
         }
         return $result;
+    }
+
+    public function reset_chat()
+    {
+        global $user;
+        db_update('llmchat')
+            ->set_fe('arch','true')
+            ->cond_fv('cuserid',$user->login,'=')
+            ->cond_fb('arch',['opposite' => true])
+            ->execute();
+        $this->last_chatid = '';
     }
 }
 
@@ -522,13 +576,15 @@ class Qdrant_VectorDB
         ];
     }
 
-    public function put(string $id,string $plaintext): bool
+    public function put(string $id,string $text_to_vect, string|null $text_payload = null): bool
     {
         if (empty($this->embedding_function))
         {
             throw new Exception('Embedding function is not set.');
         }
-        $vector = call_user_func($this->embedding_function, $plaintext);
+        $vector = call_user_func($this->embedding_function, $text_to_vect);
+
+        $payloadtext = $text_payload ?? $text_to_vect;
 
         $payload = [
             'points' => [[
@@ -536,7 +592,7 @@ class Qdrant_VectorDB
                 'vector'  => [
                     $this->vectordb_collection_vectorname => $vector,
                 ],
-                'payload' => [ 'text' => $id . ':' . $plaintext ],
+                'payload' => [ 'text' => $id . ':' . $payloadtext ],
             ]]
         ];
 
