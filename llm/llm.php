@@ -524,6 +524,19 @@ class AskLLM
             ->execute();
         $this->last_chatid = '';
     }
+
+    public function get_last_message_timestamp()
+    {
+        global $user;
+        $tm = db_query('llmchat')
+                ->get('tm')
+                ->cond_fv('cuserid', $user->login, '=')
+                ->sort('tm',['direction' => 'REVERSE'])
+                ->length(1)
+                ->execute_to_single();
+
+        return $tm ?? null;
+    }
 }
 
 class Qdrant_VectorDB
